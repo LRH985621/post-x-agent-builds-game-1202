@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rocket Star Dash — a tiny browser game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #05060f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: min(100vw, 177.78vh); height: min(100vh, 56.25vw); }
+</style>
+</head>
+<body>
+<canvas id="game" width="1920" height="1080"></canvas>
+<script>
+"use strict";
+/*
+ * Rocket Star Dash — a tiny browser game, written by hand for the
+ * make.fun bounty "The agent builds a game from one prompt".
+ *
+ * One sentence prompt:
+ *   Build a tiny browser game: a little rocket dodges falling meteors
+ *   and collects stars with the arrow keys, 30 seconds on the clock,
+ *   score on screen.
+ *
+ * Rules: arrow keys fly the rocket. A star is +10. A meteor hit is -15
+ * and briefly stuns the rocket. 30 seconds on the clock, then TIME'S UP.
+ * Press R to play again.
+ *
+ * Everything is drawn in code on one canvas: no image assets, no
+ * libraries, no network. The simulation is deterministic: a seeded
+ * generator drives every spawn, so the same frame number always shows
+ * the same picture. ?frame=N renders exactly frame N (30 fps steps,
+ * 900 frames = the whole 30-second round) and window.__renderFrame(n)
+ * returns the state after that frame — used to shoot the video.
+ * ?autopilot=1 lets the rocket fly itself in live mode too.
+ */
+
+const W = 1920, H = 1080;
+const FPS = 30;
+const GAME_FRAMES = 30 * FPS;      // 900 frames = 30 seconds
+const STAR_POINTS = 10;
+const METEOR_PENALTY = -15;
+const SEED = 20261202;
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+// --- seeded random (mulberry32): the only source of randomness -------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// --- background starfield: fixed positions, drawn from a seed ---------
+const bgStars = (function () {
+  const rnd = mulberry32(SEED ^ 0x5eed);
+  const out = [];
+  for (let i = 0; i < 170; i++) {
+    out.push({
+      x: rnd() * W, y: rnd() * H,
+      r: 0.6 + rnd() * 2.0,
+      tw: rnd() * Math.PI * 2,        // twinkle phase
+      sp: 0.4 + rnd() * 1.6,          // twinkle speed
+    });
+  }
+  return out;
+})();
+
+// --- game state --------------------------------------------------------
+let state = null;
+
+function newState() {
+  return {
+    frame: 0,
+    score: 0,
+    stars: 0,
+    hits: 0,
+    over: false,
+    rocket: { x: W / 2, y: H - 220, vx: 0, vy: 0, tilt: 0, invuln: 0 },
+    meteors: [],
+    starsList: [],
+    parts: [],          // spark / explosion particles
+    rng: mulberry32(SEED),
+  };
+}
+
+// A rocky lump: a fixed set of radius wobbles per meteor, so each rock
+// keeps its own shape while it spins.
+function spawnMeteor(rng, frame) {
+  const r = 26 + rng() * 30;
+  const bumps = [];
+  for (let i = 0; i < 9; i++) bumps.push(0.78 + rng() * 0.45);
+  const diff = 1 + frame / GAME_FRAMES;      // the sky gets busier
+  return {
+    x: 60 + rng() * (W - 120),
+    y: -70,
+    r: r,
+    vy: (6.2 + rng() * 4.4) * diff,
+    vx: (rng() - 0.5) * 2.4,
+    rot: rng() * Math.PI * 2,
+    spin: (rng() - 0.5) * 0.09,
+    bumps: bumps,
+  };
+}
+
+function spawnStar(rng) {
+  return {
+    x: 60 + rng() * (W - 120),
+    y: -50,
+    r: 26,
+    vy: 4.4 + rng() * 1.8,
+    vx: (rng() - 0.5) * 1.2,
+    rot: rng() * Math.PI * 2,
+    spin: 0.03 + rng() * 0.04,
+    pulse: rng() * Math.PI * 2,
+  };
+}
+
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = state.rng() * Math.PI * 2;
+    const v = (0.4 + state.rng() * 0.6) * speed;
+    state.parts.push({
+      x: x, y: y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 22 + Math.floor(state.rng() * 14),
+      max: 36,
+      color: color, r: 3 + state.rng() * 4,
+    });
+  }
+}
+
+// --- the autopilot: chase the nearest star, sidestep incoming rocks ---
+function autopilotDrive() {
+  const rk = state.rocket;
+  let tx = rk.x, ty = rk.y;   // where the rocket wants to be
+  let danger = false;
+
+  // 1) nearest star wins as the target
+  let best = null, bestD = Infinity;
+  for (const s of state.starsList) {
+    const dx = s.x - rk.x, dy = s.y - rk.y;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  if (best) { tx = best.x; ty = best.y; }
+
+  // 2) any meteor lined up to hit us pushes us sideways, hard
+  let pushX = 0;
+  for (const m of state.meteors) {
+    if (m.y > rk.y - 320 && m.y < rk.y + 60) {
+      const dx = rk.x - m.x;
+      const reach = m.r + 64;
+      if (Math.abs(dx) < reach) {
+        const w = (reach - Math.abs(dx)) / reach;
+        pushX += (dx >= 0 ? 1 : -1) * w * 26;
+        danger = true;
+      }
+    }
+  }
+
+  const k = danger ? 0.55 : 1.0;   // dodging outranks collecting
+  let wantX = rk.x + (tx - rk.x) * 0.16 * k + pushX;
+  let wantY = rk.y + (ty - rk.y) * 0.10 * k;
+  // stay a little below the action so meteors can be seen coming
+  wantY = Math.max(wantY, H - 560);
+  wantY = Math.min(wantY, H - 140);
+
+  rk.vx = clamp(wantX - rk.x, -17, 17);
+  rk.vy = clamp(wantY - rk.y, -13, 13);
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// --- one fixed 1/30 s step ---------------------------------------------
+function step(keys, auto) {
+  const rk = state.rocket;
+  if (state.over) { state.frame++; return; }
+  state.frame++;
+
+  // spawn: meteors get more frequent as the clock runs down
+  const t = state.frame / GAME_FRAMES;
+  if (state.rng() < 0.045 + t * 0.05) state.meteors.push(spawnMeteor(state.rng, state.frame));
+  if (state.rng() < 0.052) state.starsList.push(spawnStar(state.rng));
+
+  // drive the rocket
+  if (auto) {
+    autopilotDrive();
+  } else {
+    const ACC = 1.7, MAXV = 16;
+    if (keys.left)  rk.vx -= ACC;
+    if (keys.right) rk.vx += ACC;
+    if (keys.up)    rk.vy -= ACC;
+    if (keys.down)  rk.vy += ACC;
+    rk.vx = clamp(rk.vx * 0.86, -MAXV, MAXV);
+    rk.vy = clamp(rk.vy * 0.86, -MAXV, MAXV);
+  }
+  rk.x = clamp(rk.x + rk.vx, 50, W - 50);
+  rk.y = clamp(rk.y + rk.vy, 90, H - 110);
+  rk.tilt = clamp(rk.vx * 0.028, -0.42, 0.42);
+  if (rk.invuln > 0) rk.invuln--;
+
+  // meteors fall and spin
+  for (let i = state.meteors.length - 1; i >= 0; i--) {
+    const m = state.meteors[i];
+    m.y += m.vy; m.x += m.vx; m.rot += m.spin;
+    if (m.y - m.r > H + 40) state.meteors.splice(i, 1);
+  }
+  // stars fall and spin
+  for (let i = state.starsList.length - 1; i >= 0; i--) {
+    const s = state.starsList[i];
+    s.y += s.vy; s.x += s.vx; s.rot += s.spin;
+    if (s.y - s.r > H + 40) state.starsList.splice(i, 1);
+  }
+  // particles fade
+  for (let i = state.parts.length - 1; i >= 0; i--) {
+    const p = state.parts[i];
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.94; p.vy *= 0.94; p.life--;
+    if (p.life <= 0) state.parts.splice(i, 1);
+  }
+
+  // collisions
+  const rr = 34;   // rocket hit radius (forgiving on purpose)
+  for (let i = state.starsList.length - 1; i >= 0; i--) {
+    const s = state.starsList[i];
+    const dx = s.x - rk.x, dy = s.y - rk.y;
+    if (dx * dx + dy * dy < (rr + s.r) * (rr + s.r)) {
+      state.score += STAR_POINTS;
+      state.stars++;
+      burst(s.x, s.y, "#ffd94a", 16, 7);
+      state.starsList.splice(i, 1);
+    }
+  }
+  if (rk.invuln === 0) {
+    for (let i = state.meteors.length - 1; i >= 0; i--) {
+      const m = state.meteors[i];
+      const dx = m.x - rk.x, dy = m.y - rk.y;
+      if (dx * dx + dy * dy < (rr * 0.8 + m.r * 0.82) * (rr * 0.8 + m.r * 0.82)) {
+        state.score += METEOR_PENALTY;
+        state.hits++;
+        rk.invuln = 36;   // about a second of grace
+        burst(rk.x, rk.y, "#ff7a4d", 26, 10);
+        state.meteors.splice(i, 1);
+        break;
+      }
+    }
+  }
+
+  if (state.frame >= GAME_FRAMES) state.over = true;
+}
+
+// --- drawing ------------------------------------------------------------
+function drawStarShape(c, r, rot) {
+  c.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = rot + (i * Math.PI) / 5 - Math.PI / 2;
+    const rad = (i % 2 === 0) ? r : r * 0.45;
+    const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
+    if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  c.closePath();
+}
+
+function drawRocket(c, rk, frame) {
+  c.save();
+  c.translate(rk.x, rk.y);
+  c.rotate(rk.tilt);
+  if (rk.invuln > 0 && Math.floor(frame / 4) % 2 === 0) c.globalAlpha = 0.35;
+
+  // flame: flickers with the frame counter
+  const fl = 34 + Math.sin(frame * 0.9) * 8 + Math.sin(frame * 2.3) * 5;
+  const fg = c.createLinearGradient(0, 34, 0, 34 + fl + 26);
+  fg.addColorStop(0, "rgba(255, 214, 90, 0.95)");
+  fg.addColorStop(0.55, "rgba(255, 122, 60, 0.9)");
+  fg.addColorStop(1, "rgba(255, 80, 60, 0)");
+  c.fillStyle = fg;
+  c.beginPath();
+  c.moveTo(-13, 30);
+  c.quadraticCurveTo(0, 34 + fl + 26, 13, 30);
+  c.closePath();
+  c.fill();
+
+  // fins
+  c.fillStyle = "#e2543e";
+  c.beginPath();
+  c.moveTo(-16, 6); c.lineTo(-34, 34); c.lineTo(-14, 30); c.closePath();
+  c.fill();
+  c.beginPath();
+  c.moveTo(16, 6); c.lineTo(34, 34); c.lineTo(14, 30); c.closePath();
+  c.fill();
+
+  // body
+  const body = c.createLinearGradient(-18, 0, 18, 0);
+  body.addColorStop(0, "#dfe8f5");
+  body.addColorStop(0.5, "#ffffff");
+  body.addColorStop(1, "#b9c7dc");
+  c.fillStyle = body;
+  c.beginPath();
+  c.moveTo(0, -52);
+  c.quadraticCurveTo(20, -28, 18, 4);
+  c.lineTo(18, 26);
+  c.quadraticCurveTo(18, 34, 10, 34);
+  c.lineTo(-10, 34);
+  c.quadraticCurveTo(-18, 34, -18, 26);
+  c.lineTo(-18, 4);
+  c.quadraticCurveTo(-20, -28, 0, -52);
+  c.closePath();
+  c.fill();
+  c.strokeStyle = "rgba(30, 44, 80, 0.55)";
+  c.lineWidth = 2;
+  c.stroke();
+
+  // nose tip
+  c.fillStyle = "#e2543e";
+  c.beginPath();
+  c.moveTo(0, -52);
+  c.quadraticCurveTo(9, -38, 11, -26);
+  c.lineTo(-11, -26);
+  c.quadraticCurveTo(-9, -38, 0, -52);
+  c.closePath();
+  c.fill();
+
+  // window
+  c.fillStyle = "#7fd4ff";
+  c.beginPath();
+  c.arc(0, -6, 11, 0, Math.PI * 2);
+  c.fill();
+  c.strokeStyle = "#2a4a6b";
+  c.lineWidth = 3;
+  c.stroke();
+  c.fillStyle = "rgba(255,255,255,0.85)";
+  c.beginPath();
+  c.arc(-4, -10, 3.5, 0, Math.PI * 2);
+  c.fill();
+
+  // belly stripe
+  c.fillStyle = "#2f6fd0";
+  c.fillRect(-18, 12, 36, 6);
+  c.restore();
+}
+
+function drawMeteor(c, m) {
+  c.save();
+  c.translate(m.x, m.y);
+  c.rotate(m.rot);
+  const g = c.createRadialGradient(-m.r * 0.3, -m.r * 0.3, m.r * 0.15, 0, 0, m.r * 1.15);
+  g.addColorStop(0, "#9a7f6a");
+  g.addColorStop(0.6, "#6b5344");
+  g.addColorStop(1, "#3d2f26");
+  c.fillStyle = g;
+  c.beginPath();
+  for (let i = 0; i < m.bumps.length; i++) {
+    const a = (i / m.bumps.length) * Math.PI * 2;
+    const r = m.r * m.bumps[i];
+    const x = Math.cos(a) * r, y = Math.sin(a) * r;
+    if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  c.closePath();
+  c.fill();
+  // craters
+  c.fillStyle = "rgba(30, 18, 12, 0.45)";
+  c.beginPath(); c.arc(-m.r * 0.3, m.r * 0.1, m.r * 0.22, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(m.r * 0.28, -m.r * 0.32, m.r * 0.16, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(m.r * 0.1, m.r * 0.42, m.r * 0.13, 0, Math.PI * 2); c.fill();
+  // hot rim on the leading edge
+  c.strokeStyle = "rgba(255, 150, 60, 0.7)";
+  c.lineWidth = 3;
+  c.beginPath();
+  c.arc(0, 0, m.r * 0.92, 0.35, Math.PI - 0.35);
+  c.stroke();
+  c.restore();
+}
+
+function drawStarItem(c, s, frame) {
+  const pulse = 1 + Math.sin(frame * 0.18 + s.pulse) * 0.12;
+  c.save();
+  c.translate(s.x, s.y);
+  const glow = c.createRadialGradient(0, 0, 2, 0, 0, s.r * 2.1);
+  glow.addColorStop(0, "rgba(255, 217, 74, 0.5)");
+  glow.addColorStop(1, "rgba(255, 217, 74, 0)");
+  c.fillStyle = glow;
+  c.beginPath(); c.arc(0, 0, s.r * 2.1, 0, Math.PI * 2); c.fill();
+  c.rotate(s.rot);
+  c.scale(pulse, pulse);
+  c.fillStyle = "#ffd94a";
+  drawStarShape(c, s.r, 0);
+  c.fill();
+  c.strokeStyle = "#c98f1b";
+  c.lineWidth = 2.5;
+  c.stroke();
+  c.fillStyle = "#fff3b0";
+  drawStarShape(c, s.r * 0.45, 0);
+  c.fill();
+  c.restore();
+}
+
+function draw() {
+  const frame = state.frame;
+  // deep-space backdrop
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#070a24");
+  bg.addColorStop(0.55, "#0d1030");
+  bg.addColorStop(1, "#1c1445");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // nebula blobs
+  ctx.save();
+  ctx.globalAlpha = 0.5;
+  let neb = ctx.createRadialGradient(320, 240, 20, 320, 240, 420);
+  neb.addColorStop(0, "rgba(86, 64, 160, 0.55)");
+  neb.addColorStop(1, "rgba(86, 64, 160, 0)");
+  ctx.fillStyle = neb;
+  ctx.fillRect(0, 0, 900, 700);
+  neb = ctx.createRadialGradient(1650, 820, 20, 1650, 820, 480);
+  neb.addColorStop(0, "rgba(40, 90, 150, 0.5)");
+  neb.addColorStop(1, "rgba(40, 90, 150, 0)");
+  ctx.fillStyle = neb;
+  ctx.fillRect(1100, 300, 820, 780);
+  ctx.restore();
+
+  // twinkling background stars
+  for (const s of bgStars) {
+    const a = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(frame * 0.05 * s.sp + s.tw));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // a ringed planet, low on the left, for depth
+  ctx.save();
+  ctx.translate(240, 880);
+  const pg = ctx.createRadialGradient(-18, -22, 8, 0, 0, 120);
+  pg.addColorStop(0, "#c98f5f");
+  pg.addColorStop(1, "#6e4426");
+  ctx.fillStyle = pg;
+  ctx.beginPath(); ctx.arc(0, 0, 105, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "rgba(255, 220, 160, 0.75)";
+  ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.ellipse(0, 0, 165, 34, -0.32, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+
+  // ground glow under the play area
+  const gg = ctx.createLinearGradient(0, H - 130, 0, H);
+  gg.addColorStop(0, "rgba(60, 110, 220, 0)");
+  gg.addColorStop(1, "rgba(60, 110, 220, 0.28)");
+  ctx.fillStyle = gg;
+  ctx.fillRect(0, H - 130, W, 130);
+
+  // items
+  for (const s of state.starsList) drawStarItem(ctx, s, frame);
+  for (const m of state.meteors) drawMeteor(ctx, m);
+
+  // particles
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  drawRocket(ctx, state.rocket, frame);
+
+  // ---- HUD ----
+  ctx.textBaseline = "alphabetic";
+  // score panel, top left
+  ctx.fillStyle = "rgba(8, 12, 34, 0.62)";
+  roundRect(36, 30, 430, 116, 18);
+  ctx.fill();
+  ctx.fillStyle = "#ffd94a";
+  ctx.font = "bold 34px 'DejaVu Sans', sans-serif";
+  ctx.fillText("SCORE", 66, 78);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 58px 'DejaVu Sans', sans-serif";
+  ctx.fillText(String(state.score), 66, 132);
+  ctx.fillStyle = "#aab4d8";
+  ctx.font = "28px 'DejaVu Sans', sans-serif";
+  ctx.fillText("★ " + state.stars + "   ☄ " + state.hits, 300, 128);
+
+  // timer panel, top centre
+  const left = Math.max(0, (GAME_FRAMES - frame) / FPS);
+  ctx.fillStyle = "rgba(8, 12, 34, 0.62)";
+  roundRect(W / 2 - 215, 30, 430, 116, 18);
+  ctx.fill();
+  ctx.fillStyle = left <= 5 ? "#ff6a5e" : "#ffd94a";
+  ctx.font = "bold 34px 'DejaVu Sans', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("TIME", W / 2, 78);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 58px 'DejaVu Sans', sans-serif";
+  ctx.fillText(left.toFixed(1) + "s", W / 2, 132);
+  ctx.textAlign = "left";
+
+  // title, top right
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 40px 'DejaVu Sans', sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText("ROCKET STAR DASH", W - 40, 82);
+  ctx.fillStyle = "#aab4d8";
+  ctx.font = "26px 'DejaVu Sans', sans-serif";
+  ctx.fillText("dodge meteors · catch stars", W - 40, 122);
+  ctx.textAlign = "left";
+
+  // time bar under the timer
+  const frac = 1 - frame / GAME_FRAMES;
+  ctx.fillStyle = "rgba(255,255,255,0.18)";
+  roundRect(W / 2 - 215, 156, 430, 10, 5);
+  ctx.fill();
+  ctx.fillStyle = frac > 0.25 ? "#4dd0e1" : "#ff6a5e";
+  if (frac > 0) { roundRect(W / 2 - 215, 156, 430 * frac, 10, 5); ctx.fill(); }
+
+  // start hint / game-over overlay
+  if (!state.over && frame < 45) {
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "bold 36px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Arrow keys to fly  ·  R to restart", W / 2, H - 48);
+    ctx.textAlign = "left";
+  }
+  if (state.over) {
+    ctx.fillStyle = "rgba(4, 6, 18, 0.66)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 120px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("TIME'S UP!", W / 2, 430);
+    ctx.fillStyle = "#ffd94a";
+    ctx.font = "bold 46px 'DejaVu Sans', sans-serif";
+    ctx.fillText("FINAL SCORE", W / 2, 540);
+    ctx.font = "bold 200px 'DejaVu Sans', sans-serif";
+    ctx.fillText(String(state.score), W / 2, 740);
+    ctx.fillStyle = "#dfe4f5";
+    ctx.font = "36px 'DejaVu Sans', sans-serif";
+    ctx.fillText("★ " + state.stars + " stars caught    ☄ " + state.hits + " meteor hits",
+      W / 2, 830);
+    ctx.fillStyle = "#aab4d8";
+    ctx.font = "32px 'DejaVu Sans', sans-serif";
+    ctx.fillText("Press R to play again", W / 2, 920);
+    ctx.textAlign = "left";
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// --- deterministic frame mode ------------------------------------------
+// ?frame=N renders exactly frame N of a fresh autopilot round.
+function renderFrame(n) {
+  state = newState();
+  const keys = { left: false, right: false, up: false, down: false };
+  const target = Math.max(0, Math.min(GAME_FRAMES, n | 0));
+  for (let i = 0; i < target; i++) step(keys, true);
+  // render one extra still for frame 0 so the opening shot has the rocket
+  draw();
+  return {
+    frame: state.frame,
+    score: state.score,
+    stars: state.stars,
+    hits: state.hits,
+    over: state.over,
+    timeLeft: Math.max(0, (GAME_FRAMES - state.frame) / FPS),
+  };
+}
+
+// --- live mode ------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const keys = { left: false, right: false, up: false, down: false };
+const frameParam = params.get("frame");
+const autopilot = params.get("autopilot") === "1";
+
+if (frameParam !== null) {
+  // deterministic still: no loop, no timers
+  window.__renderFrame = renderFrame;
+  renderFrame(parseInt(frameParam, 10) || 0);
+} else {
+  window.__renderFrame = renderFrame;
+  state = newState();
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft")  { keys.left = true; e.preventDefault(); }
+    if (e.key === "ArrowRight") { keys.right = true; e.preventDefault(); }
+    if (e.key === "ArrowUp")    { keys.up = true; e.preventDefault(); }
+    if (e.key === "ArrowDown")  { keys.down = true; e.preventDefault(); }
+    if (e.key === "r" || e.key === "R") { state = newState(); }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowLeft")  keys.left = false;
+    if (e.key === "ArrowRight") keys.right = false;
+    if (e.key === "ArrowUp")    keys.up = false;
+    if (e.key === "ArrowDown")  keys.down = false;
+  });
+  let last = 0, acc = 0;
+  function loop(ts) {
+    if (!last) last = ts;
+    acc += Math.min(100, ts - last);
+    last = ts;
+    while (acc >= 1000 / FPS) {
+      acc -= 1000 / FPS;
+      if (!state.over) step(keys, autopilot);
+      else state.frame++;   // keep the end card frozen, timer at zero
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
