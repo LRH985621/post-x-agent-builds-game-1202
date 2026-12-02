@@ -1,0 +1,11 @@
+# build intermediates: frame sequences and check screenshots are
+# reproducible from the scripts in build/ and are not committed.
+build/frames/
+build/gameframes/
+build/check_*.png
+build/recheck*.png
+build/frame-test-*.png
+build/main.mp4
+build/card_coded.mp4
+out/
+build/final_*.png
